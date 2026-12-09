@@ -1,0 +1,21 @@
+# Byte-compiled / optimized / DLL files
+__pycache__/
+*.py[cod]
+*$py.class
+
+# Virtual environments
+venv/
+env/
+ENV/
+
+# Large training dataset files
+ml/*.csv
+*.csv
+
+# Environment variables
+.env
+
+# IDE & Editor folders
+.vscode/
+.idea/
+*.swp
