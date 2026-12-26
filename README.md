@@ -13,9 +13,9 @@
 ## ✨ Key Features
 
 - **🔍 Intelligent URL Scanner**: Decomposes URLs into lexical and structural components to flag potential fraud vectors in real time (<50ms).
-- **🤖 Machine Learning Threat Engine**: Powered by a trained **Random Forest classifier** evaluating 10+ URL features with a **99%+ detection rate**.
-- **📊 Granular Risk Scoring**: Provides a calibrated security risk percentage and itemized pass/warning checks for each scanned link.
-- **🔐 User Authentication**: Secure registration, login, and password hashing (`pbkdf2:sha256`) with MySQL session management.
+- **🤖 Machine Learning Threat Engine**: Powered by a trained **Random Forest classifier** evaluating 10 lexical and structural URL features.
+- **📊 Risk Score & Breakdown**: Reports the model's uncalibrated phishing class probability (`predict_proba`) alongside itemized security checks for each scanned link.
+- **🔐 User Authentication**: Secure registration, login, and password hashing (`Werkzeug`) with MySQL session management.
 - **📋 Telemetry & Scan Audit Log**: Maintains a chronological scan history allowing users to track previous audits and review historical verdicts.
 - **🎨 Editorial Architectural UI**: Designed with a high-end minimalist editorial aesthetic featuring warm parchment canvas, terracotta coral accents, and SVG vector micro-interactions.
 
@@ -49,12 +49,14 @@ LinkShield extracts key lexical, structural, and entropy features from each subm
 ## 📂 Project Structure
 
 ```text
-mini project/
+LinkShield/
 ├── ml/
 │   ├── phishing_model_new.pkl      # Trained Random Forest model (Required)
+│   ├── extract_features.py         # Feature extraction script
 │   ├── train_model.py              # Model training script
-│   └── test_model.py               # Standalone model validation script
-├── app.py                          # Flask backend API & routing
+│   ├── test_model.py               # Standalone model validation script
+│   └── cross_validate.py           # 5-fold cross-validation script
+├── app.py                          # Flask backend API & static file server
 ├── index.html                      # Homepage & hero overview
 ├── scanner.html                    # URL scanner interface
 ├── result.html                     # Security analysis verdict view
@@ -81,8 +83,8 @@ Ensure you have the following installed:
 ### 1. Clone the Repository
 
 ```bash
-git clone https://github.com/YOUR_USERNAME/linkshield.git
-cd linkshield
+git clone https://github.com/gnanika20/LinkShield.git
+cd LinkShield
 ```
 
 ---
@@ -123,7 +125,7 @@ CREATE TABLE IF NOT EXISTS users (
     id INT AUTO_INCREMENT PRIMARY KEY,
     name VARCHAR(255) NOT NULL,
     email VARCHAR(255) UNIQUE NOT NULL,
-    password VARCHAR(255) NOT NULL,
+    password_hash VARCHAR(255) NOT NULL,
     created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
 );
 
@@ -132,15 +134,40 @@ CREATE TABLE IF NOT EXISTS scans (
     id INT AUTO_INCREMENT PRIMARY KEY,
     user_id INT NOT NULL,
     url TEXT NOT NULL,
-    safe BOOLEAN NOT NULL,
+    is_safe BOOLEAN NOT NULL,
     risk_score FLOAT DEFAULT NULL,
     prediction VARCHAR(50) DEFAULT NULL,
-    created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+    scanned_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
     FOREIGN KEY (user_id) REFERENCES users(id) ON DELETE CASCADE
+);
+
+-- Scan reasons table
+CREATE TABLE IF NOT EXISTS scan_reasons (
+    id INT AUTO_INCREMENT PRIMARY KEY,
+    scan_id INT NOT NULL,
+    reason TEXT NOT NULL,
+    FOREIGN KEY (scan_id) REFERENCES scans(id) ON DELETE CASCADE
 );
 ```
 
-> **Note:** If your MySQL database credentials differ from the defaults (`root` with no password on `localhost:3306`), configure them via environment variables:
+> **Migrating an existing database:** If you previously created `users` with a `password` column or `scans` with `safe` / `created_at` columns, run the following non-destructive migration statements (which preserve existing users and scan history):
+> ```sql
+> USE linkshield;
+> ALTER TABLE users CHANGE COLUMN password password_hash VARCHAR(255) NOT NULL;
+> ALTER TABLE scans CHANGE COLUMN safe is_safe BOOLEAN NOT NULL;
+> ALTER TABLE scans CHANGE COLUMN created_at scanned_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP;
+> CREATE TABLE IF NOT EXISTS scan_reasons (
+>     id INT AUTO_INCREMENT PRIMARY KEY,
+>     scan_id INT NOT NULL,
+>     reason TEXT NOT NULL,
+>     FOREIGN KEY (scan_id) REFERENCES scans(id) ON DELETE CASCADE
+> );
+> ```
+
+> **Environment Variables:** Configure database and Flask security settings via environment variables before starting the server:
+> - `FLASK_SECRET_KEY` (required in production for persistent, signed sessions)
+> - `FLASK_DEBUG` (default: `false`; set `true` only for local development)
+> - `SESSION_COOKIE_SECURE` (default: `false`; set `true` when serving over HTTPS)
 > - `MYSQL_HOST` (default: `127.0.0.1`)
 > - `MYSQL_PORT` (default: `3306`)
 > - `MYSQL_USER` (default: `root`)

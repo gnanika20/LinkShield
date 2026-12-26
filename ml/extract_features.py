@@ -127,49 +127,50 @@ def extract_features(url):
     }
 
 
-# ==============================
-# Load dataset
-# ==============================
+if __name__ == "__main__":
+    # ==============================
+    # Load dataset
+    # ==============================
 
-df = pd.read_csv("phishing_url_dataset_unique.csv")
-
-
-# ==============================
-# Extract features
-# ==============================
-
-features = df["url"].apply(extract_features)
-
-features_df = pd.DataFrame(features.tolist())
+    df = pd.read_csv("phishing_url_dataset_unique.csv")
 
 
-# Add label
-features_df["label"] = df["label"].values
+    # ==============================
+    # Extract features
+    # ==============================
+
+    features = df["url"].apply(extract_features)
+
+    features_df = pd.DataFrame(features.tolist())
 
 
-# ==============================
-# Save feature dataset
-# ==============================
-
-features_df.to_csv(
-    "phishing_features_new.csv",
-    index=False
-)
+    # Add label
+    features_df["label"] = df["label"].values
 
 
-print("Feature extraction completed!")
+    # ==============================
+    # Save feature dataset
+    # ==============================
 
-print("\nDataset shape:")
-print(features_df.shape)
+    features_df.to_csv(
+        "phishing_features_new.csv",
+        index=False
+    )
 
-print("\nColumns:")
-print(features_df.columns.tolist())
 
-print("\nFirst 5 rows:")
-print(features_df.head())
+    print("Feature extraction completed!")
 
-print("\nLabel distribution:")
-print(features_df["label"].value_counts())
+    print("\nDataset shape:")
+    print(features_df.shape)
 
-print("\nSaved as:")
-print("phishing_features_new.csv")
+    print("\nColumns:")
+    print(features_df.columns.tolist())
+
+    print("\nFirst 5 rows:")
+    print(features_df.head())
+
+    print("\nLabel distribution:")
+    print(features_df["label"].value_counts())
+
+    print("\nSaved as:")
+    print("phishing_features_new.csv")

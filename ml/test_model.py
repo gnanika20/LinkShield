@@ -6,6 +6,9 @@ from extract_features import extract_features
 
 # Load trained model
 model = joblib.load("phishing_model_new.pkl")
+classes = list(model.classes_)
+phishing_class_index = classes.index(1)
+feature_columns = list(getattr(model, "feature_names_in_", []))
 
 
 # Test URLs
@@ -29,8 +32,10 @@ for url in test_urls:
     # Extract features
     features = extract_features(url)
 
-    # Convert to DataFrame
+    # Convert to DataFrame with exact training feature order
     features_df = pd.DataFrame([features])
+    if feature_columns:
+        features_df = features_df[feature_columns]
 
     # Prediction
     prediction = model.predict(features_df)[0]
@@ -38,7 +43,7 @@ for url in test_urls:
     # Probability
     probabilities = model.predict_proba(features_df)[0]
 
-    phishing_probability = probabilities[1]
+    phishing_probability = probabilities[phishing_class_index]
 
     if prediction == 1:
         result = "PHISHING"

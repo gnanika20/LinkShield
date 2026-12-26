@@ -3,16 +3,42 @@ import mysql.connector
 from mysql.connector import Error
 from werkzeug.security import generate_password_hash, check_password_hash
 from urllib.parse import urlparse
-import re
-from datetime import datetime
+from collections import Counter, defaultdict, deque
+import ipaddress
+import logging
+import math
 import os
+import re
+import secrets
+import threading
+import time
+from datetime import datetime, timedelta
 import joblib
 import pandas as pd
+
 app = Flask(__name__)
-app.secret_key = os.environ.get(
-    "FLASK_SECRET_KEY",
-    "linkshield-dev-secret-change-me"
+
+# Secret key: require FLASK_SECRET_KEY in production; in local dev generate an
+# ephemeral random key rather than using a predictable hardcoded string.
+_secret_key = os.environ.get("FLASK_SECRET_KEY")
+if not _secret_key:
+    _secret_key = secrets.token_hex(32)
+    logging.warning(
+        "FLASK_SECRET_KEY is not set; using an ephemeral random secret key "
+        "for this process. Set FLASK_SECRET_KEY in production."
+    )
+
+app.secret_key = _secret_key
+app.config.update(
+    MAX_CONTENT_LENGTH=64 * 1024,  # 64 KB max request payload
+    SESSION_COOKIE_HTTPONLY=True,
+    SESSION_COOKIE_SAMESITE="Lax",
+    SESSION_COOKIE_SECURE=(
+        os.environ.get("SESSION_COOKIE_SECURE", "false").lower() == "true"
+    ),
+    PERMANENT_SESSION_LIFETIME=timedelta(hours=12),
 )
+
 DB_CONFIG = {
     "host": os.environ.get("MYSQL_HOST", "127.0.0.1"),
     "port": int(os.environ.get("MYSQL_PORT", "3306")),
@@ -22,6 +48,81 @@ DB_CONFIG = {
 }
 
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
+
+ALLOWED_FRONTEND_FILES = {
+    "index.html",
+    "scanner.html",
+    "result.html",
+    "history.html",
+    "login.html",
+    "register.html",
+    "style.css",
+    "script.js",
+}
+
+
+# =========================================================
+# RATE LIMITING & SECURITY HEADERS
+# =========================================================
+
+_rate_limit_lock = threading.Lock()
+_rate_limit_buckets = defaultdict(deque)
+
+
+def is_rate_limited(bucket_key, max_requests, window_seconds):
+    """Thread-safe sliding-window rate limiter."""
+    now = time.monotonic()
+    cutoff = now - window_seconds
+    with _rate_limit_lock:
+        timestamps = _rate_limit_buckets[bucket_key]
+        while timestamps and timestamps[0] <= cutoff:
+            timestamps.popleft()
+        if len(timestamps) >= max_requests:
+            return True
+        timestamps.append(now)
+        return False
+
+
+def get_client_ip():
+    """Return client IP address for rate-limiting."""
+    return request.remote_addr or "unknown"
+
+
+@app.after_request
+def add_security_headers(response):
+    """Attach standard security headers to all responses."""
+    response.headers.setdefault("X-Content-Type-Options", "nosniff")
+    response.headers.setdefault("X-Frame-Options", "DENY")
+    response.headers.setdefault(
+        "Referrer-Policy", "strict-origin-when-cross-origin"
+    )
+    if request.path.startswith("/api/"):
+        response.headers.setdefault("Cache-Control", "no-store")
+    return response
+
+
+@app.errorhandler(413)
+def request_too_large(_error):
+    return jsonify({
+        "success": False,
+        "message": "Request payload is too large."
+    }), 413
+
+
+@app.errorhandler(405)
+def method_not_allowed(_error):
+    return jsonify({
+        "success": False,
+        "message": "Method not allowed."
+    }), 405
+
+
+@app.errorhandler(500)
+def internal_server_error(_error):
+    return jsonify({
+        "success": False,
+        "message": "An unexpected server error occurred."
+    }), 500
 
 
 # =========================================================
@@ -34,8 +135,39 @@ MODEL_PATH = os.path.join(
     "phishing_model_new.pkl"
 )
 
+if not os.path.isfile(MODEL_PATH):
+    raise FileNotFoundError(
+        f"ML model file not found at expected path: {MODEL_PATH}"
+    )
+
 # Load the trained Random Forest model
 model = joblib.load(MODEL_PATH)
+
+FEATURE_COLUMNS = list(
+    getattr(
+        model,
+        "feature_names_in_",
+        [
+            "url_length",
+            "num_dots",
+            "has_https",
+            "has_ip",
+            "num_subdirs",
+            "num_params",
+            "suspicious_words",
+            "special_char_count",
+            "digits_count",
+            "entropy",
+        ],
+    )
+)
+
+_model_classes = list(getattr(model, "classes_", [0, 1]))
+if 1 not in _model_classes:
+    raise ValueError(
+        f"Expected phishing class label 1 in model.classes_, got {_model_classes}"
+    )
+PHISHING_CLASS_INDEX = _model_classes.index(1)
 
 
 # =========================================================
@@ -51,18 +183,69 @@ def get_db():
 # URL VALIDATION
 # =========================================================
 
+_DOMAIN_LABEL_RE = re.compile(r"^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$")
+_INVALID_PERCENT_RE = re.compile(r"%(?![0-9a-fA-F]{2})")
+_EMAIL_RE = re.compile(r"^[^@\s]+@[^@\s]+\.[^@\s]+$")
+
+
 def valid_url(url):
-    """Basic URL validation."""
+    """Validate URL format, scheme, hostname, port, encoding, and length."""
+    if not isinstance(url, str):
+        return False
+
+    url = url.strip()
+    if not url or len(url) > 2048:
+        return False
+
+    # Reject whitespace or ASCII control characters
+    if any(ch.isspace() or ord(ch) < 32 or ord(ch) == 127 for ch in url):
+        return False
+
+    # Reject malformed percent-encoding (e.g. %ZZ or trailing %)
+    if _INVALID_PERCENT_RE.search(url):
+        return False
+
     try:
         parsed = urlparse(url)
-
-        return (
-            parsed.scheme in ("http", "https")
-            and bool(parsed.netloc)
-        )
-
+        port = parsed.port
+    except ValueError:
+        return False
     except Exception:
         return False
+
+    if parsed.scheme.lower() not in ("http", "https"):
+        return False
+
+    if port is not None and not (1 <= port <= 65535):
+        return False
+
+    hostname = parsed.hostname
+    if not hostname or len(hostname) > 253:
+        return False
+
+    # Allow valid IPv4 or IPv6 addresses
+    try:
+        ipaddress.ip_address(hostname)
+        return True
+    except ValueError:
+        pass
+
+    # Reject IPv4-like strings that failed ip_address() (e.g. 999.999.999.999)
+    if re.fullmatch(r"[\d.]+", hostname):
+        return False
+
+    host_lower = hostname.rstrip(".").lower()
+    if host_lower == "localhost":
+        return True
+
+    if "." not in host_lower:
+        return False
+
+    labels = host_lower.split(".")
+    if any(not _DOMAIN_LABEL_RE.match(label) for label in labels):
+        return False
+
+    return True
 
 
 # =========================================================
@@ -95,9 +278,6 @@ def calculate_entropy(text):
 
     if not text:
         return 0.0
-
-    from collections import Counter
-    import math
 
     counts = Counter(text)
     length = len(text)
@@ -145,13 +325,10 @@ def extract_features(url):
         parsed.hostname or ""
     ) else 0
 
-    # Number of subdirectories
-    path = parsed.path.strip("/")
-
-    if path:
-        num_subdirs = len(path.split("/"))
-    else:
-        num_subdirs = 0
+    # Number of subdirectories (must match ml/extract_features.py)
+    num_subdirs = len(
+        [part for part in parsed.path.split("/") if part]
+    ) if parsed.path else 0
 
     # Number of parameters
     num_params = len(
@@ -166,11 +343,9 @@ def extract_features(url):
         if word in lower_url
     )
 
-    # Special characters
-    special_char_count = sum(
-        1 for char in url
-        if not char.isalnum()
-        and char not in "/:."
+    # Special characters (must match ml/extract_features.py)
+    special_char_count = len(
+        re.findall(r"[@?=&%_\-:#]", url)
     )
 
     # Digits
@@ -214,20 +389,20 @@ def analyze_url(url):
     # Extract features
     features = extract_features(url)
 
-    # Convert features into DataFrame
-    features_df = pd.DataFrame([features])
+    # Convert features into DataFrame with exact training column order
+    features_df = pd.DataFrame([features])[FEATURE_COLUMNS]
 
     # Get prediction
     prediction_value = int(
         model.predict(features_df)[0]
     )
 
-    # Get probability
+    # Get uncalibrated class probabilities using model.classes_ mapping
     probabilities = model.predict_proba(features_df)[0]
 
-    # Probability of phishing
+    # Probability of phishing (class 1)
     phishing_probability = float(
-        probabilities[1] * 100
+        probabilities[PHISHING_CLASS_INDEX] * 100
     )
 
     # -----------------------------------------------------
@@ -372,7 +547,15 @@ def analyze_url(url):
 @app.route("/api/register", methods=["POST"])
 def register():
 
-    data = request.get_json(silent=True) or {}
+    if is_rate_limited(f"register:{get_client_ip()}", max_requests=10, window_seconds=60):
+        return jsonify({
+            "success": False,
+            "message": "Too many registration attempts. Please try again later."
+        }), 429
+
+    data = request.get_json(silent=True)
+    if not isinstance(data, dict):
+        data = {}
 
     name = str(
         data.get("name", "")
@@ -393,11 +576,23 @@ def register():
             "message": "Please fill all fields."
         }), 400
 
-    if len(password) < 6:
+    if len(name) > 255 or len(email) > 255:
+        return jsonify({
+            "success": False,
+            "message": "Name or email exceeds maximum length."
+        }), 400
+
+    if not _EMAIL_RE.match(email):
+        return jsonify({
+            "success": False,
+            "message": "Please enter a valid email address."
+        }), 400
+
+    if len(password) < 6 or len(password) > 128:
 
         return jsonify({
             "success": False,
-            "message": "Password must be at least 6 characters."
+            "message": "Password must be between 6 and 128 characters."
         }), 400
 
     password_hash = generate_password_hash(
@@ -463,7 +658,15 @@ def register():
 @app.route("/api/login", methods=["POST"])
 def login():
 
-    data = request.get_json(silent=True) or {}
+    if is_rate_limited(f"login:{get_client_ip()}", max_requests=15, window_seconds=60):
+        return jsonify({
+            "success": False,
+            "message": "Too many login attempts. Please try again later."
+        }), 429
+
+    data = request.get_json(silent=True)
+    if not isinstance(data, dict):
+        data = {}
 
     email = str(
         data.get("email", "")
@@ -479,6 +682,12 @@ def login():
             "success": False,
             "message": "Please enter email and password."
         }), 400
+
+    if len(email) > 255 or len(password) > 128:
+        return jsonify({
+            "success": False,
+            "message": "Invalid login details."
+        }), 401
 
     conn = None
     cursor = None
@@ -506,16 +715,23 @@ def login():
 
         user = cursor.fetchone()
 
-        if not user or not check_password_hash(
-            user["password_hash"],
-            password
-        ):
+        stored_hash = user.get("password_hash") if user else None
+        valid_password = False
+        if stored_hash:
+            try:
+                valid_password = check_password_hash(stored_hash, password)
+            except ValueError:
+                valid_password = False
+
+        if not user or not valid_password:
 
             return jsonify({
                 "success": False,
                 "message": "Invalid login details."
             }), 401
 
+        session.clear()
+        session.permanent = True
         session["user_id"] = user["id"]
         session["user_name"] = user["name"]
         session["user_email"] = user["email"]
@@ -598,9 +814,17 @@ def scan():
             "message": "Please login first."
         }), 401
 
+    if is_rate_limited(f"scan:{session['user_id']}:{get_client_ip()}", max_requests=30, window_seconds=60):
+        return jsonify({
+            "success": False,
+            "message": "Rate limit exceeded. Please wait before scanning more URLs."
+        }), 429
+
     data = request.get_json(
         silent=True
-    ) or {}
+    )
+    if not isinstance(data, dict):
+        data = {}
 
     url = str(
         data.get("url", "")
@@ -1116,8 +1340,8 @@ def index():
 @app.route("/<path:filename>")
 def frontend_files(filename):
 
-    # Prevent API routes from being treated as frontend files.
-    if filename.startswith("api/"):
+    # Prevent API routes and non-public files (e.g. app.py, .env, ml/*) from being served.
+    if filename.startswith("api/") or filename not in ALLOWED_FRONTEND_FILES:
 
         return jsonify({
             "success": False,
@@ -1136,10 +1360,12 @@ def frontend_files(filename):
 
 if __name__ == "__main__":
 
+    debug_mode = os.environ.get("FLASK_DEBUG", "false").lower() == "true"
+
     print("LinkShield Flask server starting...")
     print("Database:", DB_CONFIG["database"])
     print("ML Model:", MODEL_PATH)
     print("Open: http://127.0.0.1:5000")
 
-    app.run(debug=True)
+    app.run(debug=debug_mode)
 
